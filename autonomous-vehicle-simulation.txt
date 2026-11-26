@@ -1,0 +1,1709 @@
+%% =====================================================================
+% AV_LIVE_SIM.m
+% AUTONOMOUS VEHICLE — DYNAMIC 60-SECOND REAL-TIME SIMULATION
+%
+% Improvements:
+%   1. Smooth 60-second simulation
+%   2. Dynamic moving obstacles
+%   3. Dynamic pedestrians
+%   4. Smooth lane-change trajectory
+%   5. Medium-risk obstacles trigger avoidance when appropriate
+%   6. Emergency braking only for genuinely critical situations
+%   7. No obstacle-label overlap
+%   8. No sudden visual glitches
+%   9. Vehicle resumes speed after obstacle clearance
+%  10. Better TTC / distance safety logic
+%% =====================================================================
+
+clear;
+clc;
+close all;
+
+rng('shuffle');
+
+%% =====================================================================
+% PARAMETERS
+%% =====================================================================
+
+P.dt          = 0.10;
+P.simDuration = 60.0;
+
+% Real-time speed
+P.frameTime   = P.dt;
+
+% Road
+P.laneY       = [2 6];
+P.roadY       = [0 8];
+
+% Ego vehicle
+P.vSet        = 45/3.6;       % 45 km/h
+P.aMax        = 1.2;
+P.aBrake      = -6.0;
+P.aCaution    = -0.8;
+
+% Perception
+P.senseR      = 35;
+P.laneHalf    = 2.2;
+
+% Risk
+P.ttcHigh     = 2.2;
+P.ttcMed      = 4.5;
+
+P.criticalDist = 5.5;
+P.warningDist  = 12.0;
+
+% Lane change
+P.lcTime      = 2.2;
+
+% Dynamic spawning
+P.spawnMin    = 8;
+P.spawnMax    = 12;
+
+% Obstacles should initially appear comfortably ahead
+P.minSpawnDist = 38;
+
+%% =====================================================================
+% FIGURE
+%% =====================================================================
+
+fig = figure( ...
+    'Color',[0.05 0.06 0.07], ...
+    'Position',[60 70 1260 700], ...
+    'Name','AUTONOMOUS VEHICLE — REAL-TIME SIMULATION', ...
+    'NumberTitle','off', ...
+    'MenuBar','none', ...
+    'ToolBar','none');
+
+%% =====================================================================
+% ROAD VIEW
+%% =====================================================================
+
+axR = axes( ...
+    'Parent',fig, ...
+    'Position',[0.035 0.36 0.62 0.58], ...
+    'Color',[0.10 0.11 0.13], ...
+    'XColor',[0.55 0.60 0.66], ...
+    'YColor',[0.55 0.60 0.66]);
+
+hold(axR,'on');
+
+ylim(axR,[-2.5 10.5]);
+
+title(axR, ...
+    'ROAD VIEW  —  EGO FIXED, WORLD SCROLLS', ...
+    'Color','w', ...
+    'FontSize',11, ...
+    'FontWeight','bold');
+
+xlabel(axR,'longitudinal [m]');
+ylabel(axR,'lateral [m]');
+
+%% =====================================================================
+% SIDE PANEL
+%% =====================================================================
+
+axP = axes( ...
+    'Parent',fig, ...
+    'Position',[0.675 0.02 0.31 0.96]);
+
+axis(axP,'off');
+
+xlim(axP,[0 1]);
+ylim(axP,[0 1]);
+
+hPanel = text( ...
+    axP, ...
+    0.02, ...
+    0.99, ...
+    '', ...
+    'Color',[0.90 0.94 0.98], ...
+    'FontName','FixedWidth', ...
+    'FontSize',10.5, ...
+    'VerticalAlignment','top', ...
+    'Interpreter','none');
+
+%% =====================================================================
+% BOTTOM HUD
+%% =====================================================================
+
+axH = axes( ...
+    'Parent',fig, ...
+    'Position',[0.035 0.10 0.62 0.22]);
+
+axis(axH,'off');
+
+xlim(axH,[0 1]);
+ylim(axH,[0 1]);
+
+hHud = text( ...
+    axH, ...
+    0, ...
+    0.98, ...
+    '', ...
+    'Color',[0.90 0.94 0.98], ...
+    'FontName','FixedWidth', ...
+    'FontSize',10.2, ...
+    'VerticalAlignment','top', ...
+    'Interpreter','none');
+
+%% =====================================================================
+% BUTTONS
+%% =====================================================================
+
+setappdata(fig,'paused',false);
+setappdata(fig,'inject',false);
+setappdata(fig,'reset',false);
+
+uicontrol( ...
+    fig, ...
+    'Style','pushbutton', ...
+    'String','Inject obstacle', ...
+    'Units','normalized', ...
+    'Position',[0.035 0.02 0.13 0.055], ...
+    'BackgroundColor',[0.16 0.18 0.21], ...
+    'ForegroundColor','w', ...
+    'FontSize',9, ...
+    'Callback',@(s,e) setappdata(fig,'inject',true));
+
+hPauseBtn = uicontrol( ...
+    fig, ...
+    'Style','pushbutton', ...
+    'String','Pause', ...
+    'Units','normalized', ...
+    'Position',[0.175 0.02 0.10 0.055], ...
+    'BackgroundColor',[0.16 0.18 0.21], ...
+    'ForegroundColor','w', ...
+    'FontSize',9);
+
+set( ...
+    hPauseBtn, ...
+    'Callback',@(s,e) togglePause(fig,s));
+
+uicontrol( ...
+    fig, ...
+    'Style','pushbutton', ...
+    'String','Reset', ...
+    'Units','normalized', ...
+    'Position',[0.285 0.02 0.10 0.055], ...
+    'BackgroundColor',[0.16 0.18 0.21], ...
+    'ForegroundColor','w', ...
+    'FontSize',9, ...
+    'Callback',@(s,e) setappdata(fig,'reset',true));
+
+%% =====================================================================
+% STATIC ROAD
+%% =====================================================================
+
+plot( ...
+    axR, ...
+    [-100 1e5], ...
+    [0 0], ...
+    '-', ...
+    'Color',[0.85 0.88 0.92], ...
+    'LineWidth',2);
+
+plot( ...
+    axR, ...
+    [-100 1e5], ...
+    [8 8], ...
+    '-', ...
+    'Color',[0.85 0.88 0.92], ...
+    'LineWidth',2);
+
+hDash = plot( ...
+    axR, ...
+    NaN, ...
+    NaN, ...
+    '--', ...
+    'Color',[0.55 0.60 0.66], ...
+    'LineWidth',1.2);
+
+%% =====================================================================
+% SENSOR CONE
+%% =====================================================================
+
+hCone = patch( ...
+    axR, ...
+    'XData',NaN, ...
+    'YData',NaN, ...
+    'FaceColor',[0.25 0.66 0.98], ...
+    'FaceAlpha',0.09, ...
+    'EdgeColor','none');
+
+%% =====================================================================
+% EGO VEHICLE
+%% =====================================================================
+
+hEgo = patch( ...
+    axR, ...
+    'XData',NaN, ...
+    'YData',NaN, ...
+    'FaceColor',[0.25 0.66 0.98], ...
+    'EdgeColor','w', ...
+    'LineWidth',1.5);
+
+hEgoL = text( ...
+    axR, ...
+    NaN, ...
+    NaN, ...
+    'EGO', ...
+    'Color','w', ...
+    'FontSize',8, ...
+    'HorizontalAlignment','center', ...
+    'FontWeight','bold');
+
+%% =====================================================================
+% DYNAMIC GRAPHICS
+%% =====================================================================
+
+hCars      = gobjects(0);
+hObs       = gobjects(0);
+hObsLabels = gobjects(0);
+hPeds      = gobjects(0);
+hPedLabels = gobjects(0);
+
+hDetection = plot( ...
+    axR, ...
+    NaN, ...
+    NaN, ...
+    's', ...
+    'MarkerSize',16, ...
+    'MarkerEdgeColor',[1 0.85 0.2], ...
+    'LineWidth',1.8);
+
+hPath = plot( ...
+    axR, ...
+    NaN, ...
+    NaN, ...
+    '--', ...
+    'Color',[0.3 1.0 0.6], ...
+    'LineWidth',1.5);
+
+hAlert = text( ...
+    axR, ...
+    NaN, ...
+    NaN, ...
+    '', ...
+    'Color',[1 0.3 0.3], ...
+    'FontSize',9.5, ...
+    'FontWeight','bold', ...
+    'HorizontalAlignment','center');
+
+%% =====================================================================
+% INITIAL STATE
+%% =====================================================================
+
+[ego,cars,obs,peds,t,nextSpawn,logL] = initState(P);
+
+%% =====================================================================
+% MAIN SIMULATION LOOP
+%% =====================================================================
+
+while ishandle(fig) && t < P.simDuration
+
+    frameClock = tic;
+
+    %% ================================================================
+    % RESET
+    %% ================================================================
+
+    if getappdata(fig,'reset')
+
+        setappdata(fig,'reset',false);
+
+        [ego,cars,obs,peds,t,nextSpawn,logL] = initState(P);
+
+        deleteValid(hCars);
+        deleteValid(hObs);
+        deleteValid(hObsLabels);
+        deleteValid(hPeds);
+        deleteValid(hPedLabels);
+
+        hCars = gobjects(0);
+        hObs = gobjects(0);
+        hObsLabels = gobjects(0);
+        hPeds = gobjects(0);
+        hPedLabels = gobjects(0);
+
+        set(hPath,'XData',NaN,'YData',NaN);
+        set(hDetection,'XData',NaN,'YData',NaN);
+        set(hAlert,'String','');
+
+    end
+
+    %% ================================================================
+    % PAUSE
+    %% ================================================================
+
+    if getappdata(fig,'paused')
+
+        drawnow;
+        pause(0.05);
+
+        continue;
+
+    end
+
+    %% ================================================================
+    % TIME
+    %% ================================================================
+
+    t = t + P.dt;
+
+    %% ================================================================
+    % MANUAL OBSTACLE
+    %% ================================================================
+
+    if getappdata(fig,'inject')
+
+        setappdata(fig,'inject',false);
+
+        obs(end+1) = createObstacle( ...
+            ego.x + 38 + rand*8, ...
+            ego.y, ...
+            ego.v*0.55);
+
+        logL = pushLog( ...
+            logL, ...
+            t, ...
+            'MANUAL ALERT: obstacle detected ahead');
+
+    end
+
+    %% ================================================================
+    % RANDOM DYNAMIC EVENTS
+    %% ================================================================
+
+    if t > nextSpawn
+
+        nextSpawn = ...
+            t + ...
+            P.spawnMin + ...
+            rand*(P.spawnMax-P.spawnMin);
+
+        if rand < 0.75
+
+            %% ---------------------------------------------------------
+            % OBSTACLE
+            %% ---------------------------------------------------------
+
+            if rand < 0.70
+
+                lane = ego.lane;
+
+            else
+
+                lane = 3 - ego.lane;
+
+            end
+
+            spawnDistance = ...
+                P.minSpawnDist + rand*15;
+
+            % Dynamic obstacle speed
+            obstacleSpeed = ...
+                15/3.6 + rand*(32/3.6);
+
+            obs(end+1) = createObstacle( ...
+                ego.x + spawnDistance, ...
+                P.laneY(lane), ...
+                obstacleSpeed);
+
+            logL = pushLog( ...
+                logL, ...
+                t, ...
+                'DYNAMIC EVENT: obstacle entered roadway');
+
+        else
+
+            %% ---------------------------------------------------------
+            % PEDESTRIAN
+            %% ---------------------------------------------------------
+
+            peds(end+1) = struct( ...
+                'x',ego.x+40+rand*25, ...
+                'y',-1.2, ...
+                'vy',2.2+rand*0.9);
+
+            logL = pushLog( ...
+                logL, ...
+                t, ...
+                'DYNAMIC EVENT: pedestrian entering roadway');
+
+        end
+
+    end
+
+    %% ================================================================
+    % MOVE WORLD
+    %% ================================================================
+
+    % Other vehicles
+    for i = 1:numel(cars)
+
+        cars(i).x = ...
+            cars(i).x + ...
+            cars(i).v*P.dt;
+
+    end
+
+    % Dynamic obstacles
+    for i = 1:numel(obs)
+
+        obs(i).x = ...
+            obs(i).x + ...
+            obs(i).vx*P.dt;
+
+        % Small natural lateral movement
+        obs(i).y = ...
+            obs(i).baseY + ...
+            0.08*sin(0.8*t + obs(i).phase);
+
+    end
+
+    % Pedestrians
+    for i = 1:numel(peds)
+
+        peds(i).y = ...
+            peds(i).y + ...
+            peds(i).vy*P.dt;
+
+    end
+
+    %% ================================================================
+    % REMOVE OLD OBJECTS
+    %% ================================================================
+
+    if ~isempty(peds)
+
+        keep = ...
+            [peds.y] < P.roadY(2)+3 & ...
+            [peds.x] > ego.x-30;
+
+        peds = peds(keep);
+
+    end
+
+    if ~isempty(obs)
+
+        keep = ...
+            [obs.x] > ego.x-30 & ...
+            [obs.x] < ego.x+100;
+
+        obs = obs(keep);
+
+    end
+
+    if ~isempty(cars)
+
+        keep = ...
+            [cars.x] > ego.x-50 & ...
+            [cars.x] < ego.x+100;
+
+        cars = cars(keep);
+
+    end
+
+    %% ================================================================
+    % PERCEPTION
+    %% ================================================================
+
+    det = [];
+    dMin = Inf;
+
+    cand = [ ...
+        packCand(obs,'Obstacle',0), ...
+        packCand(cars,'Vehicle',1), ...
+        packCand(peds,'Pedestrian',2)];
+
+    for i = 1:numel(cand)
+
+        d = cand(i).x - ego.x;
+
+        lateralDistance = ...
+            abs(cand(i).y-ego.y);
+
+        if d > 0 && ...
+                d < P.senseR && ...
+                lateralDistance < P.laneHalf && ...
+                d < dMin
+
+            dMin = d;
+
+            det = cand(i);
+
+            det.d = d;
+
+        end
+
+    end
+
+    %% ================================================================
+    % TTC
+    %% ================================================================
+
+    ttc = Inf;
+
+    if ~isempty(det)
+
+        closingSpeed = ...
+            ego.v - det.vx;
+
+        if closingSpeed > 0.15
+
+            ttc = det.d / closingSpeed;
+
+        end
+
+    end
+
+    %% ================================================================
+    % RISK ASSESSMENT
+    %% ================================================================
+
+    risk = "LOW";
+
+    if ~isempty(det)
+
+        if det.d <= P.criticalDist
+
+            risk = "HIGH";
+
+        elseif ~isinf(ttc) && ttc <= P.ttcHigh
+
+            risk = "HIGH";
+
+        elseif det.d <= P.warningDist
+
+            risk = "MEDIUM";
+
+        elseif ~isinf(ttc) && ttc <= P.ttcMed
+
+            risk = "MEDIUM";
+
+        end
+
+    end
+
+    %% ================================================================
+    % ADJACENT-LANE CHECK
+    %% ================================================================
+
+    otherLane = 3 - ego.lane;
+
+    adjacentClear = true;
+
+    for i = 1:numel(cand)
+
+        dx = cand(i).x - ego.x;
+
+        dy = abs(cand(i).y - P.laneY(otherLane));
+
+        if dx > -8 && ...
+                dx < 30 && ...
+                dy < P.laneHalf
+
+            adjacentClear = false;
+
+            break;
+
+        end
+
+    end
+
+    %% ================================================================
+    % PLANNING
+    %% ================================================================
+
+    plan = "Lane Follow";
+
+    %% ---------------------------------------------------------------
+    % HIGH RISK
+    %% ---------------------------------------------------------------
+
+    if risk == "HIGH" && ~ego.lc
+
+        if adjacentClear
+
+            % Perform lane change instead of simply stopping
+            ego.lc = true;
+
+            ego.lcS = 0;
+
+            ego.lcFrom = ego.y;
+
+            ego.lcTo = P.laneY(otherLane);
+
+            ego.lane = otherLane;
+
+            ego.mode = "EMERGENCY AVOIDANCE";
+
+            if ego.lcTo > ego.lcFrom
+
+                plan = "LEFT AVOIDANCE";
+
+            else
+
+                plan = "RIGHT AVOIDANCE";
+
+            end
+
+            if isempty(det)
+
+                detectedName = "OBJECT";
+
+            else
+
+                detectedName = det.type;
+
+            end
+
+            logL = pushLog( ...
+                logL, ...
+                t, ...
+                sprintf( ...
+                '%s %.1fm -> avoidance initiated', ...
+                detectedName, ...
+                det.d));
+
+        else
+
+            ego.mode = "EMERGENCY BRAKE";
+
+            plan = "EMERGENCY BRAKE";
+
+            logL = pushLog( ...
+                logL, ...
+                t, ...
+                'Adjacent lane blocked -> emergency braking');
+
+        end
+
+    %% ---------------------------------------------------------------
+    % MEDIUM RISK
+    %% ---------------------------------------------------------------
+
+    elseif risk == "MEDIUM" && ~ego.lc
+
+        % IMPORTANT:
+        % Do NOT simply stop at 9–12 m.
+        % If another lane is available, start avoidance.
+
+        if ~isempty(det) && ...
+                det.d < 13 && ...
+                adjacentClear
+
+            ego.lc = true;
+
+            ego.lcS = 0;
+
+            ego.lcFrom = ego.y;
+
+            ego.lcTo = P.laneY(otherLane);
+
+            ego.lane = otherLane;
+
+            ego.mode = "PROACTIVE AVOIDANCE";
+
+            if ego.lcTo > ego.lcFrom
+
+                plan = "LEFT AVOIDANCE";
+
+            else
+
+                plan = "RIGHT AVOIDANCE";
+
+            end
+
+            logL = pushLog( ...
+                logL, ...
+                t, ...
+                sprintf( ...
+                'MEDIUM risk %.1fm -> proactive lane change', ...
+                det.d));
+
+        else
+
+            ego.mode = "CAUTION";
+
+            plan = "SLOW & MONITOR";
+
+        end
+
+    %% ---------------------------------------------------------------
+    % NORMAL
+    %% ---------------------------------------------------------------
+
+    elseif ~ego.lc && ...
+            ego.mode ~= "EMERGENCY BRAKE"
+
+        ego.mode = "NORMAL";
+
+        plan = "Lane Follow";
+
+    end
+
+    %% ================================================================
+    % EMERGENCY BRAKE RELEASE
+    %% ================================================================
+
+    if ego.mode == "EMERGENCY BRAKE"
+
+        if isempty(det) || det.d > 20
+
+            ego.mode = "NORMAL";
+
+        end
+
+    end
+
+    %% ================================================================
+    % CONTROL
+    %% ================================================================
+
+    if ego.mode == "EMERGENCY BRAKE"
+
+        ego.a = P.aBrake;
+
+    elseif ego.mode == "CAUTION"
+
+        ego.a = P.aCaution;
+
+    elseif ego.mode == "PROACTIVE AVOIDANCE"
+
+        % Maintain moderate speed while changing lane
+        if ego.v < 28/3.6
+
+            ego.a = 0.8;
+
+        else
+
+            ego.a = 0;
+
+        end
+
+    elseif ego.mode == "EMERGENCY AVOIDANCE"
+
+        % Controlled speed during emergency lane change
+        if ego.v > 35/3.6
+
+            ego.a = -0.8;
+
+        else
+
+            ego.a = 0.4;
+
+        end
+
+    elseif ego.v < P.vSet
+
+        ego.a = P.aMax;
+
+    else
+
+        ego.a = 0;
+
+    end
+
+    %% ================================================================
+    % UPDATE SPEED
+    %% ================================================================
+
+    ego.v = ...
+        ego.v + ...
+        ego.a*P.dt;
+
+    ego.v = ...
+        max(0,min(ego.v,P.vSet));
+
+    %% ================================================================
+    % UPDATE POSITION
+    %% ================================================================
+
+    ego.x = ...
+        ego.x + ...
+        ego.v*P.dt;
+
+    %% ================================================================
+    % SMOOTH LANE CHANGE
+    %% ================================================================
+
+    if ego.lc
+
+        ego.lcS = ...
+            min(1, ...
+            ego.lcS + ...
+            P.dt/P.lcTime);
+
+        s = ego.lcS;
+
+        % Smoothstep:
+        % starts slow -> moves quickly -> settles smoothly
+        e = ...
+            s*s*(3-2*s);
+
+        ego.y = ...
+            ego.lcFrom + ...
+            (ego.lcTo-ego.lcFrom)*e;
+
+        % Dynamic steering visualization
+        ego.steer = ...
+            sign(ego.lcTo-ego.lcFrom) * ...
+            20*sin(pi*s);
+
+        if s >= 1
+
+            ego.lc = false;
+
+            ego.steer = 0;
+
+            ego.mode = "NORMAL";
+
+            logL = pushLog( ...
+                logL, ...
+                t, ...
+                'LANE CHANGE COMPLETE -> safe lane follow');
+
+        end
+
+    else
+
+        ego.steer = 0;
+
+    end
+
+    %% ================================================================
+    % COLLISION PROTECTION
+    %% ================================================================
+
+    if ~isempty(det)
+
+        if det.d < 3.5
+
+            ego.a = P.aBrake;
+
+            ego.v = ...
+                max(0,ego.v+ego.a*P.dt);
+
+            ego.mode = "EMERGENCY BRAKE";
+
+            plan = "EMERGENCY BRAKE";
+
+        end
+
+    end
+
+    %% ================================================================
+    % ROAD VIEW
+    %% ================================================================
+
+    xlim( ...
+        axR, ...
+        [ego.x-20 ego.x+55]);
+
+    %% ================================================================
+    % LANE DIVIDER
+    %% ================================================================
+
+    xs = ...
+        ego.x-20:2:ego.x+55;
+
+    set( ...
+        hDash, ...
+        'XData',xs, ...
+        'YData',4*ones(size(xs)));
+
+    %% ================================================================
+    % EGO
+    %% ================================================================
+
+    setBox( ...
+        hEgo, ...
+        ego.x, ...
+        ego.y, ...
+        4.4, ...
+        1.9);
+
+    set( ...
+        hEgoL, ...
+        'Position',[ ...
+        ego.x ...
+        ego.y+1.7]);
+
+    %% ================================================================
+    % SENSOR CONE
+    %% ================================================================
+
+    set( ...
+        hCone, ...
+        'XData',[ ...
+        ego.x+2.2 ...
+        ego.x+P.senseR ...
+        ego.x+P.senseR], ...
+        'YData',[ ...
+        ego.y ...
+        ego.y-P.laneHalf*1.6 ...
+        ego.y+P.laneHalf*1.6]);
+
+    %% ================================================================
+    % OTHER VEHICLES
+    %% ================================================================
+
+    if numel(hCars) ~= numel(cars)
+
+        deleteValid(hCars);
+
+        hCars = gobjects(numel(cars),1);
+
+        for i = 1:numel(cars)
+
+            hCars(i) = patch( ...
+                axR, ...
+                'XData',NaN, ...
+                'YData',NaN, ...
+                'FaceColor',cars(i).col, ...
+                'EdgeColor',[0.8 0.85 0.9], ...
+                'LineWidth',1);
+
+        end
+
+    end
+
+    for i = 1:numel(cars)
+
+        setBox( ...
+            hCars(i), ...
+            cars(i).x, ...
+            cars(i).y, ...
+            4.3, ...
+            1.9);
+
+    end
+
+    %% ================================================================
+    % OBSTACLES
+    %% ================================================================
+
+    if numel(hObs) ~= numel(obs)
+
+        deleteValid(hObs);
+        deleteValid(hObsLabels);
+
+        hObs = gobjects(numel(obs),1);
+        hObsLabels = gobjects(numel(obs),1);
+
+        for i = 1:numel(obs)
+
+            hObs(i) = patch( ...
+                axR, ...
+                'XData',NaN, ...
+                'YData',NaN, ...
+                'FaceColor',[0.95 0.25 0.25], ...
+                'EdgeColor','w', ...
+                'LineWidth',1.2);
+
+            hObsLabels(i) = text( ...
+                axR, ...
+                NaN, ...
+                NaN, ...
+                'OBSTACLE', ...
+                'Color',[1 0.35 0.35], ...
+                'FontSize',7.5, ...
+                'HorizontalAlignment','center', ...
+                'FontWeight','bold');
+
+        end
+
+    end
+
+    %% ---------------------------------------------------------------
+    % DRAW EACH OBSTACLE
+    %% ---------------------------------------------------------------
+
+    for i = 1:numel(obs)
+
+        set( ...
+            hObs(i), ...
+            'XData', ...
+            obs(i).x+[-0.8 0.8 0.8 -0.8], ...
+            'YData', ...
+            obs(i).y+[-0.8 -0.8 0.8 0.8]);
+
+        % =============================================================
+        % IMPORTANT LABEL FIX
+        %
+        % Each obstacle gets a slightly different label position.
+        % This prevents:
+        %
+        % OBSTACLE
+        % OBSTACLE
+        % OBSTACLE
+        %
+        % from appearing on top of each other.
+        % =============================================================
+
+        labelOffset = ...
+            1.25 + ...
+            0.55*mod(i-1,3);
+
+        set( ...
+            hObsLabels(i), ...
+            'Position',[ ...
+            obs(i).x ...
+            obs(i).y+labelOffset]);
+
+    end
+
+    %% ================================================================
+    % PEDESTRIANS
+    %% ================================================================
+
+    if numel(hPeds) ~= numel(peds)
+
+        deleteValid(hPeds);
+        deleteValid(hPedLabels);
+
+        hPeds = gobjects(numel(peds),1);
+        hPedLabels = gobjects(numel(peds),1);
+
+        for i = 1:numel(peds)
+
+            hPeds(i) = plot( ...
+                axR, ...
+                NaN, ...
+                NaN, ...
+                'o', ...
+                'MarkerSize',8, ...
+                'MarkerFaceColor',[1 0.83 0.30], ...
+                'MarkerEdgeColor','none');
+
+            hPedLabels(i) = text( ...
+                axR, ...
+                NaN, ...
+                NaN, ...
+                'PED', ...
+                'Color',[1 0.83 0.30], ...
+                'FontSize',8, ...
+                'HorizontalAlignment','center', ...
+                'FontWeight','bold');
+
+        end
+
+    end
+
+    for i = 1:numel(peds)
+
+        set( ...
+            hPeds(i), ...
+            'XData',peds(i).x, ...
+            'YData',peds(i).y);
+
+        set( ...
+            hPedLabels(i), ...
+            'Position',[ ...
+            peds(i).x ...
+            peds(i).y+1.2]);
+
+    end
+
+    %% ================================================================
+    % DETECTION VISUALIZATION
+    %% ================================================================
+
+    if ~isempty(det)
+
+        pulse = ...
+            13 + ...
+            4*(0.5+0.5*sin(2*pi*1.8*t));
+
+        set( ...
+            hDetection, ...
+            'XData',det.x, ...
+            'YData',det.y, ...
+            'MarkerSize',pulse);
+
+        %% ------------------------------------------------------------
+        % ALERT
+        %% ------------------------------------------------------------
+
+        if risk == "HIGH"
+
+            alertText = sprintf( ...
+                '! HIGH RISK | %s | %.1f m | TTC %s', ...
+                det.type, ...
+                det.d, ...
+                ttcText(ttc));
+
+        elseif risk == "MEDIUM"
+
+            alertText = sprintf( ...
+                '! CAUTION | %s | %.1f m | TTC %s', ...
+                det.type, ...
+                det.d, ...
+                ttcText(ttc));
+
+        else
+
+            alertText = sprintf( ...
+                'DETECTED | %s | %.1f m', ...
+                det.type, ...
+                det.d);
+
+        end
+
+        %% ------------------------------------------------------------
+        % ALERT POSITION
+        %% ------------------------------------------------------------
+
+        alertY = ...
+            min(det.y+2.3,9.6);
+
+        set( ...
+            hAlert, ...
+            'Position',[ ...
+            det.x ...
+            alertY], ...
+            'String',alertText);
+
+    else
+
+        set( ...
+            hDetection, ...
+            'XData',NaN, ...
+            'YData',NaN);
+
+        set( ...
+            hAlert, ...
+            'String','');
+
+    end
+
+    %% ================================================================
+    % PREDICTED PATH
+    %% ================================================================
+
+    if ego.lc
+
+        xp = linspace( ...
+            ego.x+2, ...
+            ego.x+30, ...
+            40);
+
+        sp = linspace(0,1,40);
+
+        ep = ...
+            sp.^2 .* ...
+            (3-2*sp);
+
+        yp = ...
+            ego.lcFrom + ...
+            (ego.lcTo-ego.lcFrom).*ep;
+
+        set( ...
+            hPath, ...
+            'XData',xp, ...
+            'YData',yp);
+
+    else
+
+        set( ...
+            hPath, ...
+            'XData',NaN, ...
+            'YData',NaN);
+
+    end
+
+    %% ================================================================
+    % SIDE PANEL
+    %% ================================================================
+
+    set( ...
+        hPanel, ...
+        'String', ...
+        panelText( ...
+        t, ...
+        ego, ...
+        det, ...
+        risk, ...
+        ttc, ...
+        plan, ...
+        cars, ...
+        peds, ...
+        obs, ...
+        P));
+
+    %% ================================================================
+    % HUD
+    %% ================================================================
+
+    set( ...
+        hHud, ...
+        'String', ...
+        hudText( ...
+        ego, ...
+        logL, ...
+        t, ...
+        P));
+
+    %% ================================================================
+    % RENDER
+    %% ================================================================
+
+    drawnow;
+
+    %% ================================================================
+    % REAL-TIME PACING
+    %% ================================================================
+
+    % No real-time delay
+drawnow;
+
+end
+
+%% =====================================================================
+% SIMULATION COMPLETE
+%% =====================================================================
+
+if ishandle(fig)
+
+    logL = pushLog( ...
+        logL, ...
+        P.simDuration, ...
+        'SIMULATION COMPLETE — 60 second run finished');
+
+    set( ...
+        hPanel, ...
+        'String', ...
+        panelText( ...
+        P.simDuration, ...
+        ego, ...
+        det, ...
+        risk, ...
+        ttc, ...
+        "SIMULATION COMPLETE", ...
+        cars, ...
+        peds, ...
+        obs, ...
+        P));
+
+    set( ...
+        hHud, ...
+        'String', ...
+        hudText( ...
+        ego, ...
+        logL, ...
+        P.simDuration, ...
+        P));
+
+    drawnow;
+
+end
+
+
+%% =====================================================================
+% FUNCTIONS
+%% =====================================================================
+
+function o = createObstacle(x,y,vx)
+
+    o = struct( ...
+        'x',x, ...
+        'y',y, ...
+        'baseY',y, ...
+        'vx',vx, ...
+        'phase',rand*2*pi);
+
+end
+
+
+%% =====================================================================
+
+function [ego,cars,obs,peds,t,nextSpawn,logL] = initState(P)
+
+    ego = struct( ...
+        'x',0, ...
+        'y',P.laneY(1), ...
+        'lane',1, ...
+        'v',P.vSet, ...
+        'a',0, ...
+        'steer',0, ...
+        'mode',"NORMAL", ...
+        'lc',false, ...
+        'lcS',0, ...
+        'lcFrom',0, ...
+        'lcTo',0);
+
+    %% Other vehicles
+
+    cars = struct( ...
+        'x',{70,200}, ...
+        'y',{P.laneY(1),P.laneY(2)}, ...
+        'v',{38/3.6,34/3.6}, ...
+        'col',{ ...
+        [0.94 0.63 0.19], ...
+        [0.60 0.48 0.85]});
+
+    %% Dynamic obstacles
+
+    obs = struct( ...
+        'x',{}, ...
+        'y',{}, ...
+        'baseY',{}, ...
+        'vx',{}, ...
+        'phase',{});
+
+    %% Pedestrians
+
+    peds = struct( ...
+        'x',{}, ...
+        'y',{}, ...
+        'vy',{});
+
+    t = 0;
+
+    nextSpawn = 7;
+
+    logL = pushLog( ...
+        strings(0,1), ...
+        0, ...
+        'SIMULATION START — target speed 45 km/h');
+
+end
+
+
+%% =====================================================================
+
+function c = packCand(S,type,kind)
+
+    c = struct( ...
+        'x',{}, ...
+        'y',{}, ...
+        'vx',{}, ...
+        'type',{});
+
+    for i = 1:numel(S)
+
+        if kind == 1
+
+            vx = S(i).v;
+
+        elseif kind == 0
+
+            vx = S(i).vx;
+
+        else
+
+            vx = 0;
+
+        end
+
+        c(end+1) = struct( ...
+            'x',S(i).x, ...
+            'y',S(i).y, ...
+            'vx',vx, ...
+            'type',type); %#ok<AGROW>
+
+    end
+
+end
+
+
+%% =====================================================================
+
+function setBox(h,x,y,len,wid)
+
+    set( ...
+        h, ...
+        'XData', ...
+        x+[-1 1 1 -1]*len/2, ...
+        'YData', ...
+        y+[-1 -1 1 1]*wid/2);
+
+end
+
+
+%% =====================================================================
+
+function L = pushLog(L,t,msg)
+
+    L = [ ...
+        string(sprintf( ...
+        't=%5.1fs  %s', ...
+        t, ...
+        msg)); ...
+        L];
+
+    if numel(L) > 6
+
+        L = L(1:6);
+
+    end
+
+end
+
+
+%% =====================================================================
+
+function togglePause(fig,src)
+
+    p = ~getappdata(fig,'paused');
+
+    setappdata(fig,'paused',p);
+
+    if p
+
+        set(src,'String','Resume');
+
+    else
+
+        set(src,'String','Pause');
+
+    end
+
+end
+
+
+%% =====================================================================
+
+function deleteValid(h)
+
+    if isempty(h)
+
+        return;
+
+    end
+
+    h = h(ishandle(h));
+
+    if ~isempty(h)
+
+        delete(h);
+
+    end
+
+end
+
+
+%% =====================================================================
+
+function txt = ttcText(ttc)
+
+    if isinf(ttc)
+
+        txt = "INF";
+
+    else
+
+        txt = sprintf('%.1fs',ttc);
+
+    end
+
+end
+
+
+%% =====================================================================
+
+function s = panelText( ...
+    t,ego,det,risk,ttc,plan,cars,peds,obs,P)
+
+    L = strings(0,1);
+
+    L(end+1) = ...
+        "==========================================";
+
+    L(end+1) = ...
+        sprintf( ...
+        " SIM TIME  %6.2f / %6.2f s", ...
+        t, ...
+        P.simDuration);
+
+    L(end+1) = ...
+        "==========================================";
+
+    L(end+1) = "";
+
+    %% PERCEPTION
+
+    L(end+1) = "PERCEPTION";
+
+    vehicleCount = ...
+        sum(arrayfun( ...
+        @(c) c.x>ego.x-40 && ...
+        c.x<ego.x+80, ...
+        cars));
+
+    L(end+1) = ...
+        sprintf( ...
+        "  Vehicles in range   : %d", ...
+        vehicleCount);
+
+    L(end+1) = ...
+        sprintf( ...
+        "  Pedestrians         : %d", ...
+        numel(peds));
+
+    L(end+1) = ...
+        sprintf( ...
+        "  Dynamic obstacles   : %d", ...
+        numel(obs));
+
+    L(end+1) = ...
+        sprintf( ...
+        "  Lane                : %d", ...
+        ego.lane);
+
+    if ~isempty(det)
+
+        conf = ...
+            min(0.99, ...
+            0.72 + ...
+            0.008*(P.senseR-det.d));
+
+        L(end+1) = ...
+            sprintf( ...
+            "  Object confidence   : %3.0f%%", ...
+            conf*100);
+
+        L(end+1) = "";
+
+        L(end+1) = ...
+            "DETECTED OBJECT";
+
+        L(end+1) = ...
+            sprintf( ...
+            "  Type                : %s", ...
+            det.type);
+
+        L(end+1) = ...
+            sprintf( ...
+            "  Distance            : %5.1f m", ...
+            det.d);
+
+        L(end+1) = ...
+            sprintf( ...
+            "  Relative velocity   : %+5.1f m/s", ...
+            det.vx-ego.v);
+
+    else
+
+        L(end+1) = ...
+            "  Object confidence   :   —";
+
+        L(end+1) = "";
+
+        L(end+1) = ...
+            "DETECTED OBJECT";
+
+        L(end+1) = ...
+            "  (nothing in sensor cone)";
+
+    end
+
+    %% PLANNING
+
+    L(end+1) = "";
+
+    L(end+1) = ...
+        "PLANNING";
+
+    L(end+1) = ...
+        sprintf( ...
+        "  Maneuver            : %s", ...
+        plan);
+
+    L(end+1) = ...
+        sprintf( ...
+        "  Risk                : %s", ...
+        risk);
+
+    if isinf(ttc)
+
+        L(end+1) = ...
+            "  TTC                 : INF";
+
+    else
+
+        L(end+1) = ...
+            sprintf( ...
+            "  TTC                 : %5.2f s", ...
+            ttc);
+
+    end
+
+    %% EGO
+
+    L(end+1) = "";
+
+    L(end+1) = ...
+        "EGO STATE";
+
+    L(end+1) = ...
+        sprintf( ...
+        "  Odometry            : %6.1f m", ...
+        ego.x);
+
+    L(end+1) = ...
+        sprintf( ...
+        "  Lateral y           : %5.2f m", ...
+        ego.y);
+
+    L(end+1) = ...
+        sprintf( ...
+        "  Speed               : %5.1f km/h", ...
+        ego.v*3.6);
+
+    L(end+1) = ...
+        sprintf( ...
+        "  Accel               : %+5.2f m/s^2", ...
+        ego.a);
+
+    L(end+1) = ...
+        sprintf( ...
+        "  Steering            : %+5.1f deg", ...
+        ego.steer);
+
+    L(end+1) = ...
+        sprintf( ...
+        "  Mode                : %s", ...
+        ego.mode);
+
+    s = strjoin(L,newline);
+
+end
+
+
+%% =====================================================================
+
+function s = hudText(ego,logL,t,P)
+
+    L = strings(0,1);
+
+    L(end+1) = ...
+        sprintf( ...
+        "SIM TIME %5.1f / %5.1f s  |  SPEED %5.1f km/h  |  ACCEL %+5.2f m/s^2  |  STEER %+5.1f deg", ...
+        t, ...
+        P.simDuration, ...
+        ego.v*3.6, ...
+        ego.a, ...
+        ego.steer);
+
+    L(end+1) = ...
+        sprintf( ...
+        "MODE: %-22s | SENSOR STATUS: [Camera OK] [LiDAR OK] [GPS OK]", ...
+        ego.mode);
+
+    L(end+1) = "";
+
+    L(end+1) = ...
+        "EVENT LOG";
+
+    for i = 1:numel(logL)
+
+        L(end+1) = ...
+            "  " + logL(i);
+
+    end
+
+    s = strjoin(L,newline);
+
+end
